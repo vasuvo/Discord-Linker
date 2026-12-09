@@ -1,5 +1,13 @@
 # Discord-Linker
 
+> **ATDisc fork.** This is an unofficial fork of [MC-Linker/Discord-Linker](https://github.com/MC-Linker/Discord-Linker)
+> by Lianecx, used on the ATDisc Minecraft server (Paper build only). License unchanged: CC-BY-NC-4.0.
+> Branch `atdisc` holds the changes, `main` follows upstream. Builds are versioned `<upstream>-atdisc.<n>`; the bot
+> and the update check are told the upstream version. What it changes is listed under the `atdisc` entries in
+> [CHANGELOG.md](CHANGELOG.md). Build the Paper/Spigot jar with `./gradlew :1.12.2-spigot:shadowJar`
+> (output in `versions/1.12.2-spigot/build/libs/`). `tools/conntest/` replays network failures against a stand-in
+> bot: `bash tools/conntest/run.sh <scenario> [jar]` (run `npm install` in that folder once).
+
 [![SpigotMC](https://img.shields.io/spiget/downloads/98749?logo=spigotmc&label=SpigotMC)](https://www.spigotmc.org/resources/discord-linker.98749/)
 [![Modrinth](https://img.shields.io/modrinth/dt/xfelWIYh?logo=modrinth&label=Modrinth)](https://modrinth.com/plugin/xfelWIYh)
 [![CurseForge](https://img.shields.io/curseforge/dt/1487126?logo=curseforge&label=CurseForge)](https://www.curseforge.com/minecraft/mc-mods/discord-linker)

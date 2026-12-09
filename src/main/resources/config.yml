@@ -19,3 +19,17 @@ sync_check_interval: 30
 chatconsole_flush_seconds: 5
 # Min: 100, Max: 2000
 chatconsole_max_chars: 1000
+
+# Connection reliability
+# Reconnect when nothing has been heard from the Discord bot for this many seconds. The bot pings every 25 seconds
+# and gives up on a silent server after about 45, so reconnecting first often replaces the connection before the bot
+# posts its "Server Disconnected" message. Min: 30. 0 disables.
+heartbeat_timeout_seconds: 35
+# Chat messages wait for the bot to confirm it received them. If it doesn't within this many seconds, the connection
+# is treated as dead: it is reopened and the unconfirmed messages are sent again (rarely, one may then show twice).
+# Min: 3. 0 disables (messages sent into a dead connection are then lost).
+chat_ack_timeout_seconds: 10
+# While the bot is unreachable, chat is queued and sent once the connection is back.
+# Most messages kept (the oldest are dropped first), and how many seconds each is kept before it is dropped.
+queue_max_messages: 100
+queue_max_age_seconds: 300

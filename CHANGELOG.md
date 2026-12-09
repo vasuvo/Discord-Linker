@@ -1,3 +1,20 @@
+## 4.4.1-atdisc.1 - Connection reliability (ATDisc fork)
+- Chat no longer disappears when the connection to the bot dies silently. Before, socket.io took up to 45 s to
+  notice such a connection, and chat sent meanwhile went into the dead connection and was lost (the existing offline
+  buffer never saw it, because the socket still looked connected). Chat now waits for the bot's acknowledgement (the
+  bot acks chat on arrival); if none comes within `chat_ack_timeout_seconds` (10), the connection is reopened and the
+  unacknowledged messages are sent again, in order. A message can rarely show twice if only its ack was lost.
+- Heartbeat watchdog: if nothing at all arrives from the bot for `heartbeat_timeout_seconds` (35; the bot pings every
+  25 s), the connection is reopened. This usually beats the bot's own 45 s timeout, and the bot does not post
+  "Server Disconnected" when a new connection replaces the old one first.
+- Reconnects clear OkHttp's connection pool, so a new attempt doesn't reuse a dead keep-alive connection; connection
+  attempts give up after 10 s instead of 20 s; reconnect backoff is capped at 30 s instead of 60 s.
+- The offline queue is configurable: `queue_max_messages` (100) and `queue_max_age_seconds` (300, was 120).
+- Disconnect and reconnect lines in the server log now say why the connection dropped, how long it was down and how
+  many queued messages are being sent.
+- Fixed a NullPointerException (and the missing quit message in Discord) when another plugin sets the quit message to
+  null.
+
 ## 4.4.1 - Minecraft 26-3 Support
 - Support 26.3
 

@@ -67,7 +67,7 @@ public final class ClientManager {
     private ClientManager(LinkerDiscordEventBus discordEventBus, int botPort, String token, LinkerServer server, LinkerConfig config) {
         setBotPort(botPort);
         this.discordEventBus = discordEventBus;
-        this.client = new WebSocketDiscordClient(Collections.singletonMap("token", token), getConnectionQuery(server, config));
+        this.client = new WebSocketDiscordClient(Collections.singletonMap("token", token), getConnectionQuery(server, config), ConnectionSettings.from(config));
     }
 
     public void setBotPort(int port) {
@@ -84,7 +84,7 @@ public final class ClientManager {
             HttpURLConnection conn = (HttpURLConnection) new URL(BOT_URI + "/version").openConnection();
             try(InputStream inputStream = conn.getInputStream()) {
                 String latestVersion = new BufferedReader(new InputStreamReader(inputStream)).readLine();
-                if(!latestVersion.equals(getConfig().getPluginVersion()))
+                if(!latestVersion.equals(upstreamVersion(getConfig().getPluginVersion())))
                     getLogger().info(MinecraftChatColor.AQUA + "Please update to the latest Discord-Linker version (" + latestVersion + ") for a bug-free and feature-rich experience.");
             }
             catch(IOException ignored) {}
@@ -120,7 +120,7 @@ public final class ClientManager {
         auth.put("code", code);
         auth.put("token", token);
 
-        WebSocketDiscordClient tempClient = new WebSocketDiscordClient(auth, getConnectionQuery(getServer(), getConfig()), 5);
+        WebSocketDiscordClient tempClient = new WebSocketDiscordClient(auth, getConnectionQuery(getServer(), getConfig()), 5, ConnectionSettings.from(getConfig()));
 
         CompletableFuture<Boolean> future = new CompletableFuture<>();
 
@@ -558,13 +558,23 @@ public final class ClientManager {
 
         Map<String, String> response = new HashMap<>();
         response.put("version", server.getMinecraftVersion());
-        response.put("pluginVersion", config.getPluginVersion());
+        response.put("pluginVersion", upstreamVersion(config.getPluginVersion()));
         // Minehut servers have online mode disabled in the server.properties file, because a proxy handles authentication
         response.put("online", String.valueOf(isMinehut || server.isOnline()));
         response.put("worldPath", encodeURL(server.getWorldPath()));
         response.put("path", encodeURL(server.getWorldContainerPath()));
         response.put("floodgatePrefix", server.getFloodgatePrefix());
         return response;
+    }
+
+    /**
+     * The upstream release this build is based on: ATDisc builds are versioned {@code <upstream>-atdisc.<n>}, but the
+     * bot and the update check should see the upstream version they know.
+     */
+    static String upstreamVersion(String version) {
+        if(version == null) return null;
+        int suffix = version.indexOf("-atdisc");
+        return suffix < 0 ? version : version.substring(0, suffix);
     }
 
     public void disconnectForce() {

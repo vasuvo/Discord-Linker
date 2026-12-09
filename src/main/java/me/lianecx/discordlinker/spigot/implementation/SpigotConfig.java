@@ -69,6 +69,26 @@ public class SpigotConfig implements LinkerConfig {
     }
 
     @Override
+    public int getHeartbeatTimeoutSeconds() {
+        return config.getInt("heartbeat_timeout_seconds", 35);
+    }
+
+    @Override
+    public int getChatAckTimeoutSeconds() {
+        return config.getInt("chat_ack_timeout_seconds", 10);
+    }
+
+    @Override
+    public int getQueueMaxMessages() {
+        return config.getInt("queue_max_messages", 100);
+    }
+
+    @Override
+    public int getQueueMaxAgeSeconds() {
+        return config.getInt("queue_max_age_seconds", 300);
+    }
+
+    @Override
     public void reload() {
         plugin.reloadConfig();
         this.config = plugin.getConfig();

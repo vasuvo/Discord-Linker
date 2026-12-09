@@ -151,6 +151,26 @@ public class ModConfig implements LinkerConfig {
     }
 
     @Override
+    public int getHeartbeatTimeoutSeconds() {
+        return getIntOrDefault("heartbeat_timeout_seconds");
+    }
+
+    @Override
+    public int getChatAckTimeoutSeconds() {
+        return getIntOrDefault("chat_ack_timeout_seconds");
+    }
+
+    @Override
+    public int getQueueMaxMessages() {
+        return getIntOrDefault("queue_max_messages");
+    }
+
+    @Override
+    public int getQueueMaxAgeSeconds() {
+        return getIntOrDefault("queue_max_age_seconds");
+    }
+
+    @Override
     public void reload() {
         load();
     }

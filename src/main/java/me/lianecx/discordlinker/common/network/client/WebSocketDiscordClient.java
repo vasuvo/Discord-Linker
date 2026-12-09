@@ -13,6 +13,12 @@ import me.lianecx.discordlinker.common.util.MinecraftChatColor;
 import me.lianecx.discordlinker.common.network.protocol.responses.DiscordEventResponse;
 import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okio.ByteString;
+import org.jetbrains.annotations.NotNull;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -32,7 +38,7 @@ public final class WebSocketDiscordClient implements DiscordClient {
     public static final int DEFAULT_RECONNECTION_ATTEMPTS = Integer.MAX_VALUE; // Default to unlimited reconnection attempts
 
     private static final long RECONNECT_BASE_DELAY_MS = 5000;
-    private static final long RECONNECT_MAX_DELAY_MS = 60000;
+    private static final long RECONNECT_MAX_DELAY_MS = 30000; // upstream: 60 s; one server retrying every 15-45 s is still gentle
 
     private static final long ACK_TIMEOUT_MS = 10_000;
     private static final long TIMEOUT_LOG_INTERVAL_MS = 60_000;
@@ -40,22 +46,65 @@ public final class WebSocketDiscordClient implements DiscordClient {
     private final AtomicLong lastTimeoutLog = new AtomicLong(0);
     private final AtomicInteger suppressedTimeoutLogs = new AtomicInteger(0);
 
-    private final OfflineSendBuffer sendBuffer = new OfflineSendBuffer(ACK_TIMEOUT_MS, this::isConnected, this::rateLimitRemainingMs, this::emit);
+    private static final long WATCHDOG_INTERVAL_MS = 2_000;
+    private static final long CONNECT_TIMEOUT_MS = 10_000;
+
+    private final ConnectionSettings settings;
+    private final OfflineSendBuffer sendBuffer;
+
+    /** Last time anything (ping, event, ack) arrived from the bot, on any transport. */
+    private final AtomicLong lastInboundMs = new AtomicLong(System.currentTimeMillis());
+    /** When the current outage started, 0 while connected. */
+    private final AtomicLong disconnectedSinceMs = new AtomicLong(0);
+    /** Set while we deliberately drop and reopen a connection that looks dead. */
+    private final AtomicBoolean forcingReconnect = new AtomicBoolean(false);
+    private volatile String lastDisconnectReason;
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "DiscordLinker-ConnectionWatchdog");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final Dispatcher dispatcher = new Dispatcher();
     private final ExecutorService pool = dispatcher.executorService();
     private final Map<String, Long> rateLimitedUntil = new ConcurrentHashMap<>();
     private Socket socket;
+    private OkHttpClient okHttpClient;
 
-    public WebSocketDiscordClient(Map<String, String> auth, Map<String, String> query) {
-        this(auth, query, DEFAULT_RECONNECTION_ATTEMPTS);
+    public WebSocketDiscordClient(Map<String, String> auth, Map<String, String> query, ConnectionSettings settings) {
+        this(auth, query, DEFAULT_RECONNECTION_ATTEMPTS, settings);
     }
 
-    public WebSocketDiscordClient(Map<String, String> auth, Map<String, String> query, int reconnectionAttempts) {
-        OkHttpClient okHttpClient = new OkHttpClient.Builder()
+    public WebSocketDiscordClient(Map<String, String> auth, Map<String, String> query, int reconnectionAttempts, ConnectionSettings settings) {
+        this.settings = settings;
+        this.sendBuffer = new OfflineSendBuffer(
+                new OfflineSendBuffer.Settings(settings.queueMaxEvents, settings.queueMaxAgeMs, ACK_TIMEOUT_MS, settings.chatAckTimeoutMs),
+                this::isConnected, this::rateLimitRemainingMs,
+                new OfflineSendBuffer.Sink() {
+                    @Override
+                    public void emit(String event, Object[] payload, Consumer<DiscordEventResponse> callback) {
+                        WebSocketDiscordClient.this.emit(event, payload, callback);
+                    }
+
+                    @Override
+                    public void emitConfirmed(String event, Object[] payload, Runnable onAck) {
+                        WebSocketDiscordClient.this.emitConfirmed(event, payload, onAck);
+                    }
+                },
+                () -> forceReconnect("the Discord Bot did not confirm a chat message within " + settings.chatAckTimeoutMs / 1000 + "s"));
+
+        OkHttpClient okHttpClient = this.okHttpClient = new OkHttpClient.Builder()
                 .dispatcher(dispatcher)
                 .readTimeout(1, TimeUnit.MINUTES) // important for HTTP long-polling
+                // Long-polling: every response is traffic from the bot (pings arrive as poll responses)
+                .addInterceptor(chain -> {
+                    Response response = chain.proceed(chain.request());
+                    markInbound();
+                    return response;
+                })
                 .build();
+        // WebSocket: wrap the listener so every frame from the bot counts as a sign of life
+        WebSocket.Factory webSocketFactory = (request, listener) -> okHttpClient.newWebSocket(request, new InboundTrackingListener(listener));
 
         String queryString = query.entrySet().stream()
                 .filter(e -> e.getValue() != null)
@@ -64,7 +113,7 @@ public final class WebSocketDiscordClient implements DiscordClient {
 
         IO.Options ioOptions = new IO.Options();
         ioOptions.callFactory = okHttpClient;
-        ioOptions.webSocketFactory = okHttpClient;
+        ioOptions.webSocketFactory = webSocketFactory;
         ioOptions.auth = auth;
         ioOptions.query = queryString;
         ioOptions.reconnection = true;
@@ -72,6 +121,9 @@ public final class WebSocketDiscordClient implements DiscordClient {
         ioOptions.reconnectionDelayMax = RECONNECT_MAX_DELAY_MS;
         ioOptions.randomizationFactor = 0.5;
         ioOptions.reconnectionAttempts = reconnectionAttempts;
+        // Give up on a connection attempt after 10 s instead of socket.io's 20 s, so an attempt that hangs during a
+        // short network outage is retried sooner (and more likely to land before the bot's own 45 s timeout).
+        ioOptions.timeout = CONNECT_TIMEOUT_MS;
 
         Socket socket = IO.socket(BOT_URI, ioOptions);
 
@@ -93,7 +145,17 @@ public final class WebSocketDiscordClient implements DiscordClient {
         });
         socket.on(Socket.EVENT_CONNECT, args -> {
             getLogger().debug("[Socket.io] Connected with args: " + Arrays.toString(args));
-            getLogger().info(MinecraftChatColor.GREEN + "Connected to the Discord Bot!");
+            markInbound();
+            forcingReconnect.set(false);
+            long since = disconnectedSinceMs.getAndSet(0);
+            if(since == 0) getLogger().info(MinecraftChatColor.GREEN + "Connected to the Discord Bot!");
+            else {
+                int queued = sendBuffer.size();
+                getLogger().info(MinecraftChatColor.GREEN + "Reconnected to the Discord Bot after " + (System.currentTimeMillis() - since) / 1000 + "s"
+                        + (lastDisconnectReason != null ? " (disconnected: " + lastDisconnectReason + ")" : "")
+                        + (queued > 0 ? "; sending " + queued + " queued message" + (queued == 1 ? "" : "s") : "") + ".");
+                lastDisconnectReason = null;
+            }
             // Reconcile synced roles and update member count on connect to ensure consistency after bot restarts or disconnects
             getClientManager().reconcileSyncedRoles();
             getClientManager().updateStatsChannel(ConnJson.StatsChannel.StatsChannelEvent.MEMBERS);
@@ -102,11 +164,22 @@ public final class WebSocketDiscordClient implements DiscordClient {
 
         socket.on(Socket.EVENT_DISCONNECT, args -> {
             getLogger().debug("[Socket.io] Disconnected with args: " + Arrays.toString(args));
+            String reason = args.length > 0 ? String.valueOf(args[0]) : "unknown";
+            disconnectedSinceMs.compareAndSet(0, System.currentTimeMillis());
+            // Unconfirmed chat goes back into the queue, to be sent again on the next connection
+            sendBuffer.connectionLost();
+            evictPooledConnections();
 
+            if(forcingReconnect.get()) {
+                // Our own reconnect, already logged in forceReconnect (socket.io reports it as "forced close")
+            }
             // Server or client initiated disconnect, no reconnect
-            if(args[0].equals("io server disconnect") || args[0].equals("io client disconnect"))
+            else if(reason.equals("io server disconnect") || reason.equals("io client disconnect"))
                 getLogger().info(MinecraftChatColor.RED + "Disconnected from the Discord Bot!");
-            else getLogger().info(MinecraftChatColor.RED + "Disconnected from the Discord Bot! Reconnecting...");
+            else {
+                lastDisconnectReason = reason;
+                getLogger().info(MinecraftChatColor.RED + "Disconnected from the Discord Bot (" + reason + ")! Reconnecting...");
+            }
 
             // Server disconnected, meaning someone ran /disconnect
             if(args[0].equals("io server disconnect")) {
@@ -124,6 +197,100 @@ public final class WebSocketDiscordClient implements DiscordClient {
         });
 
         this.socket = socket;
+
+        watchdog.scheduleWithFixedDelay(this::checkHeartbeat, WATCHDOG_INTERVAL_MS, WATCHDOG_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void markInbound() {
+        lastInboundMs.set(System.currentTimeMillis());
+    }
+
+    /**
+     * A connection can die without either side being told (no FIN/RST reaches us). socket.io then only notices after
+     * pingInterval + pingTimeout (45 s with the bot's defaults), and everything emitted meanwhile is lost. The bot
+     * pings every 25 s, so a longer silence means the connection is gone: reopen it straight away.
+     */
+    private void checkHeartbeat() {
+        try {
+            if(settings.heartbeatTimeoutMs <= 0 || !isConnected() || forcingReconnect.get()) return;
+            long silentMs = System.currentTimeMillis() - lastInboundMs.get();
+            if(silentMs > settings.heartbeatTimeoutMs)
+                forceReconnect("nothing received from the Discord Bot for " + silentMs / 1000 + "s");
+        }
+        catch(Throwable t) {
+            getLogger().debug("[Socket.io] Heartbeat check failed: " + t);
+        }
+    }
+
+    /**
+     * Drops the current connection and opens a new one. On the bot's side the new connection replaces the old one,
+     * which suppresses its "Server Disconnected" message if the bot had not given up on the old one yet.
+     */
+    private void forceReconnect(String reason) {
+        if(!forcingReconnect.compareAndSet(false, true)) return;
+        if(!isConnected()) {
+            // Already down: socket.io's own reconnection is in charge
+            forcingReconnect.set(false);
+            return;
+        }
+        lastDisconnectReason = reason;
+        getLogger().warn(MinecraftChatColor.YELLOW + "Connection to the Discord Bot looks dead (" + reason + "). Reconnecting...");
+        socket.disconnect();
+        // The long-polling handshake would otherwise reuse a pooled keep-alive connection that died with the rest
+        evictPooledConnections();
+        socket.connect();
+    }
+
+    /** Pooled HTTP connections may be as dead as the socket; make the next attempt open a fresh one. */
+    private void evictPooledConnections() {
+        try {
+            okHttpClient.connectionPool().evictAll();
+        }
+        catch(Throwable t) {
+            getLogger().debug("[Socket.io] Could not clear the connection pool: " + t);
+        }
+    }
+
+    /** Wraps the socket.io WebSocket listener to record traffic from the bot. */
+    private final class InboundTrackingListener extends WebSocketListener {
+        private final WebSocketListener delegate;
+
+        InboundTrackingListener(WebSocketListener delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+            markInbound();
+            delegate.onOpen(webSocket, response);
+        }
+
+        @Override
+        public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+            markInbound();
+            delegate.onMessage(webSocket, text);
+        }
+
+        @Override
+        public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
+            markInbound();
+            delegate.onMessage(webSocket, bytes);
+        }
+
+        @Override
+        public void onClosing(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+            delegate.onClosing(webSocket, code, reason);
+        }
+
+        @Override
+        public void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+            delegate.onClosed(webSocket, code, reason);
+        }
+
+        @Override
+        public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, Response response) {
+            delegate.onFailure(webSocket, t, response);
+        }
     }
 
     public void setReconnectionAttempts(int reconnectionAttempts) {
@@ -258,6 +425,13 @@ public final class WebSocketDiscordClient implements DiscordClient {
             return;
         }
 
+        // Chat always goes through the buffer, which waits for the bot's confirmation and re-sends if none comes
+        if(callback == null && sendBuffer.isConfirmed(event)) {
+            if(!sendBuffer.offer(event, payload, null))
+                getLogger().debug("[Socket.io] Dropping event '" + event + "' because the send buffer is shut down.");
+            return;
+        }
+
         if(!isConnected()) {
             if(sendBuffer.offer(event, payload, callback)) {
                 getLogger().debug("[Socket.io] Buffered event '" + event + "' until the Discord Bot is reachable again.");
@@ -325,6 +499,15 @@ public final class WebSocketDiscordClient implements DiscordClient {
     }
 
     /**
+     * Emits with a plain ack (no per-emit timer thread); {@link OfflineSendBuffer} handles the timeout.
+     * The bot acks chat as soon as it is received, before processing it.
+     */
+    private void emitConfirmed(String event, Object[] payload, Runnable onAck) {
+        getLogger().debug("[Socket.io] Emitting confirmed event: " + event + ", payload: " + Arrays.toString(payload));
+        socket.emit(event, payload, (Ack) args -> onAck.run());
+    }
+
+    /**
      * Logs ack timeouts at most once per {@link #TIMEOUT_LOG_INTERVAL_MS}. The log line itself can be forwarded to the
      * Discord console channel, which is another request that can time out, so an unthrottled log would feed itself.
      */
@@ -357,6 +540,7 @@ public final class WebSocketDiscordClient implements DiscordClient {
 
     @Override
     public void disconnect() {
+        watchdog.shutdownNow();
         sendBuffer.shutdown();
 
         boolean wasConnected = isConnected();

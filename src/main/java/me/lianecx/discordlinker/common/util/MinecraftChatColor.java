@@ -53,6 +53,7 @@ public enum MinecraftChatColor {
      * Strips Minecraft color codes starting with '&' or '§' from the input string.
      */
     public static String stripColorCodes(String input) {
+        if(input == null) return ""; // e.g. a quit message another plugin (vane) set to null
         return input.replaceAll("(?i)[&§][0-9A-FK-OR]",  "");
     }
 }
